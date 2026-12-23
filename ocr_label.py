@@ -11,7 +11,7 @@ from storage import Storage
 
 ORDER_RE = re.compile(r"\b((?:XSD|CKD)[-\w]+)\b", re.I)
 INTL_RE = re.compile(r"\b(1Z[A-Z0-9]{10,18}|[A-Z]{2}\d{8,14}|\d{9,14})\b", re.I)
-PAIR_RE = re.compile(r"((?:XSD|CKD)[-\w]+)\s*(?:==|=|｜|\||\s)\s*(1Z[A-Z0-9]{10,18}|[A-Z]{2}\d{8,14}|\d{9,14})", re.I)
+PAIR_RE = re.compile(r"((?:XSD|CKD)[-\w]+)\s*(?:==|=|｜|\||\s)\s*(1Z[A-Z0-9]{16}(?=(?:XSD|CKD))|1Z[A-Z0-9]{10,18}|[A-Z]{2}\d{8,14}|\d{9,14})", re.I)
 
 
 def _read_response(req, timeout, context):
@@ -83,6 +83,15 @@ def ocr_image(path):
     return d["choices"][0]["message"]["content"]
 
 
+def _valid_ups_label(number):
+    if not number.startswith("1Z"):
+        return True
+    if len(number) != 18 or not number[-1].isdigit():
+        return False
+    digits = [int(c) if c.isdigit() else (ord(c) - 63) % 10 for c in number[2:]]
+    return (sum(digits[::2]) + 2 * sum(digits[1:-1:2]) + digits[-1]) % 10 == 0
+
+
 def extract_pairs(text, led=None):
     # 数字里的空格归一(OCR 常把 99 4130 5430 拆开)
     text = re.sub(r"(?<=\d)\s+(?=\d)", "", text or "")
@@ -103,6 +112,8 @@ def extract_pairs(text, led=None):
                 pairs = [(os_[0], cand[0])]
             elif len(os_) == len(ts_):
                 pairs = list(zip(os_, ts_))
+    if any(not _valid_ups_label(t) for _, t in pairs):
+        return []  # Review the entire attachment instead of silently dropping one label.
     if led:
         by_intl = {v.get("intl"): k for k, v in led.items() if v.get("intl")}
         fixed = []

@@ -718,7 +718,7 @@ def add_package(order, tracking, carrier="", operator=None, reason=None, *, sile
     return outcome
 
 
-def replace_package(order, current_tracking, new_tracking, operator, reason=None):
+def replace_package(order, current_tracking, new_tracking, operator, reason=None, *, silent=False):
     if not trim(operator) or not trim(reason):
         return {"replaced": False, "error": "operator and reason are required"}
     detected = detect_carrier(new_tracking)
@@ -759,6 +759,11 @@ def replace_package(order, current_tracking, new_tracking, operator, reason=None
             "tracking": new_tracking, "detail": "package replaced"})
         shipment["status"] = aggregate
         shipment["status_observed_at"] = event_at
+        if silent:
+            package["notify_from"] = event_at
+            shipment["history"][-1]["notification_suppressed"] = True
+            outcome.update({"replaced": True, **package})
+            return shipment, []
         shipment["needs_notify"] = True
         outcome.update({"replaced": True, **package})
         return shipment, nodes.status_intents(order, shipment, package, shipment["history"][-1], "国际运单已更换")
@@ -770,7 +775,7 @@ def replace_package(order, current_tracking, new_tracking, operator, reason=None
 
 
 def package_update(order, tracking, status, detail="", observed_at=None, binding_version=None,
-                   official_tracking=None, official_result_hash=None, *, transaction=None, audit=None):
+                   official_tracking=None, official_result_hash=None, *, transaction=None, audit=None, silent=False):
     observed = parse_observed_at(observed_at)
     normalized = norm_status(status)
     outcome = {}
@@ -831,7 +836,7 @@ def package_update(order, tracking, status, detail="", observed_at=None, binding
                 shipment["history"][-1].update(office_review=True, detail=detail[:200])
             shipment["status"] = aggregate; shipment["status_observed_at"] = observed
         # The per-parcel outbox owns this event, including recovery and retry.
-        tasks = nodes.intents(order, shipment, package, package.get("status", old_package), updates)
+        tasks = [] if silent else nodes.intents(order, shipment, package, package.get("status", old_package), updates)
         if aggregate != old_order:
             if tasks:
                 shipment["history"][-1]["node_outbox"] = tasks[-1]["payload"]["event_key"]

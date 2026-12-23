@@ -556,3 +556,7 @@ def test_fedex_system_error_is_not_a_missing_parcel(monkeypatch):
 def test_fedex_web_exception_heading_overrides_generic_transit():
     p = {"trackingNbr": "876543210123", "keyStatus": "Delivery exception", "keyStatusCD": "IT"}
     assert parse_tracking_response(p["trackingNbr"], {"output": {"packages": [p]}})["stage"] == "异常"
+
+
+def test_return_in_progress_not_normal_transit():
+    assert classify_ups("I", "Returning") == "异常"

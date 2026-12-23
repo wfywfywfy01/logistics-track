@@ -296,3 +296,23 @@ def test_legacy_alternate_package_detects_its_own_carrier(monkeypatch, tmp_path)
     packages = pipeline._packages(shipment)
 
     assert [item["carrier"] for item in packages] == ["UPS", "FEDEX"]
+
+
+def test_adjacent_tracking_pairs(monkeypatch, tmp_path):
+    from test_reliability import load_watcher, load_ocr_label
+    text = "XSD1==1ZC23W53D441135698XSD2==1Z57Y68V0429256281"
+    for module in [load_watcher(monkeypatch, tmp_path), load_ocr_label(monkeypatch, tmp_path)]:
+        assert module.extract_pairs(text) == [("XSD1", "1ZC23W53D441135698"), ("XSD2", "1Z57Y68V0429256281")]
+    assert module.extract_pairs("XSD1==1Z57768V0429256281") == []
+
+
+def test_silent_correction(monkeypatch, tmp_path):
+    p = load_pipeline(monkeypatch, tmp_path)
+    p.STORE.upsert_shipment("XSD1", {"orderNo":"XSD1", "intl":"1Z80Z20X0403667913", "status":"已出国际单"})
+    assert p.replace_package("XSD1", "1Z80Z20X0403667913", "1Z80F20X0403667913", "ops", "original verified", silent=True)["replaced"]
+    parcel = p.STORE.get_shipment("XSD1")["packages"][0]
+    assert parcel["notify_from"] and parcel["binding_history"][0]["from"] == "1Z80Z20X0403667913"
+    assert not p.STORE.list_tasks(("pending",), kinds=p.nodes.KINDS)
+    p.package_update("XSD1", parcel["tracking"], "签收", silent=True)
+    assert p.STORE.get_shipment("XSD1")["history"][-1]["notification_suppressed"]
+    assert not p.STORE.list_tasks(("pending",), kinds=p.nodes.KINDS)

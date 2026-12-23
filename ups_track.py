@@ -18,6 +18,8 @@ MILESTONE_CN = {
 def classify_status(status_type, description):
     st_type = (status_type or "").upper()
     en = (description or "").lower()
+    if en.strip() in ("returning", "returning to sender"):
+        return "异常"
     if st_type == "X":
         # 先判"已放行/已解除":Cleared Customs、hold resolved 不属于扣关(2026-10-16 修正误报)
         released = any(k in en for k in (

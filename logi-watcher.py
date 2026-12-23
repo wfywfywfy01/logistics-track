@@ -19,7 +19,7 @@ AGENT_BOT_ID = (os.environ.get("AGENT_BOT_ID") or "886e0664-78dd-4e58-af82-17b35
 ORDER_RE = re.compile(r"\b((?:XSD|CKD)[-\w]+)\b", re.I)
 INTL_RE = re.compile(r"\b(1Z[A-Z0-9]{10,18}|[A-Z]{2}\d{8,14}|\d{9,14})\b", re.I)
 # 一行内的显式配对: XSD...==1Z...  /  XSD...｜1Z...  /  XSD... 1Z...
-PAIR_RE = re.compile(r"((?:XSD|CKD)[-\w]+)\s*(?:==|=|｜|\||\s)\s*(1Z[A-Z0-9]{10,18}|[A-Z]{2}\d{8,14}|\d{9,14})", re.I)
+PAIR_RE = re.compile(r"((?:XSD|CKD)[-\w]+)\s*(?:==|=|｜|\||\s)\s*(1Z[A-Z0-9]{16}(?=(?:XSD|CKD))|1Z[A-Z0-9]{10,18}|[A-Z]{2}\d{8,14}|\d{9,14})", re.I)
 
 def cli(args):
     try:
