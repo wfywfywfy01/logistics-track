@@ -79,6 +79,15 @@ def update_nodes(package, official, changed, stage, detail, observed):
         package["seen_tracking_nodes"] = sorted(seen.union(current))
     # A verified manual/DOM transition, or a status change ahead of the scan list.
     # Repeated observations and changes to ETA or free text alone are silent.
+    # Recovered parcels establish a baseline without replaying old scans or DOM status.
+    cutoff = instant({"occurred_at_utc": package.get("notify_from")})
+    if cutoff:
+        first = not package.get("last_observation")
+        if updates:
+            return [(key, text) for key, text in updates
+                    if current[key][0] >= cutoff or (not current[key][0] and not first and seen)]
+        if first:
+            return []
     if changed and not updates:
         updates.append((result_hash(["transition", stage, observed]), clean(detail)[:200] or stage))
     return updates

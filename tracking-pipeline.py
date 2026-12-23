@@ -449,6 +449,7 @@ def _ingest_pair(order, intl, force=False, silent=False):
             if not silent:
                 current["needs_notify"] = True
             if silent:
+                _packages(current)[0]["notify_from"] = event_at
                 tasks = []
             elif previous != intl:
                 current["bound_at"] = event_at
@@ -670,7 +671,7 @@ def _package_rollup(packages):
     return min(statuses, key=lambda status: STAGES.index(status) if status in STAGES else -1)
 
 
-def add_package(order, tracking, carrier="", operator=None, reason=None):
+def add_package(order, tracking, carrier="", operator=None, reason=None, *, silent=False):
     detected = detect_carrier(tracking, carrier)
     if not detected:
         return {"added": False, "error": "unknown carrier"}
@@ -696,9 +697,15 @@ def add_package(order, tracking, carrier="", operator=None, reason=None):
                 {"from": old, "to": new, "at": event_at, "observed_at": event_at,
                  "detail": "package added"})
             shipment["status"] = new; shipment["status_observed_at"] = event_at
-            shipment["needs_notify"] = True
-            tasks = nodes.status_intents(order, shipment, package, shipment["history"][-1], "已添加国际运单")
-        else:
+            if silent:
+                shipment["history"][-1]["notification_suppressed"] = True
+            else:
+                shipment["needs_notify"] = True
+                tasks = nodes.status_intents(order, shipment, package, shipment["history"][-1], "已添加国际运单")
+        if silent:
+            package["notify_from"] = package["bound_at"]
+            tasks = []
+        elif old == new:
             tasks = nodes.intents(order, shipment, package, package["status"],
                                   [(package["bound_at"], "已添加国际运单")])
         outcome.update({"added": True, "tracking": tracking, "binding_version": version})

@@ -219,3 +219,15 @@ def test_new_label_once_then_silent_repeated_binding(app, monkeypatch):
     assert drain(app)["notified"] == 5
     assert drain(app)["notified"] == 0
     assert not app.STORE.get_shipment(ORDER)["needs_notify"]
+def test_recovery_skips_historical_scans_only():
+    parcel = {"notify_from": "2026-12-15T06:00:00Z"}
+    def apply(*hours):
+        return nodes.update_nodes(parcel, {"events": [scan(h) for h in hours]}, True, "运输中", "", "now")
+    assert apply(2, 1) == []
+    assert len(apply(7, 3, 2)) == 1
+
+
+def test_add_package_silent_recovery(app):
+    assert app.add_package(ORDER, "123456789014", silent=True)["added"]
+    assert app.STORE.get_shipment(ORDER)["packages"][-1]["notify_from"]
+    assert not app.STORE.list_tasks(("pending",), kinds=nodes.KINDS)
