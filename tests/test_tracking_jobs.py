@@ -337,3 +337,22 @@ def test_employee_browser_can_confirm_and_see_refresh(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_fedex_batch_isolated_results(tmp_path, monkeypatch):
+    import fedex_track
+    db = Storage(tmp_path)
+    a, b = "123456789012", "123456789013"
+    for num in (a, b):
+        seed(db, num, "FEDEX", order=num)
+    plan(db)
+    def batch(numbers):
+        assert set(numbers) == {a, b}
+        assert not claim(db, "other")
+        return {a: dict(success(a, "签收"), source="fedex.com")}
+    monkeypatch.setattr(fedex_track, "track_batch", batch)
+    step(db, "worker")
+    assert db.get_shipment(a)["status"] == "签收"
+    assert db.get_shipment(b)["status"] == "运输中"
+    with db.connect() as con:
+        assert con.execute("select error from tracking_jobs where tracking=?", (b,)).fetchone()[0] == "unavailable"

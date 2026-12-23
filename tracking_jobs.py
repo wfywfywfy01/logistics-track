@@ -129,7 +129,7 @@ def snapshot_time(package, api):
         return None
 
 
-def claim(store, worker, *, now=None, office_id=None, generation=None, automatic=False):
+def claim(store, worker, *, now=None, office_id=None, generation=None, automatic=False, batch=False):
     now = now or utcnow()
     stamp = iso(now)
     api = pipeline(store)
@@ -163,17 +163,25 @@ def claim(store, worker, *, now=None, office_id=None, generation=None, automatic
                 WHERE state='waiting' AND due<=?
                   AND NOT EXISTS (SELECT 1 FROM tracking_gates g WHERE g.carrier=j.carrier AND g.until_at>?)
                   AND NOT EXISTS (SELECT 1 FROM tracking_jobs r WHERE r.state='running' AND r.carrier=j.carrier)
-                  AND (SELECT count(*) FROM tracking_jobs WHERE state='running') < 2
+                  AND (SELECT count(DISTINCT carrier) FROM tracking_jobs WHERE state='running') < 2
                 ORDER BY due,id LIMIT 1""", (stamp, stamp)).fetchone()
             target, seconds = "running", 300
         if not row:
             return None
-        package = current_package(db, row, api)
-        previous = snapshot_time(package, api)
-        if previous and previous > (row["succeeded"] or ""):
-            raise TaskConflict("已有较新官网查询记录")
-        return dict(db.execute("""UPDATE tracking_jobs SET state=?,owner=?,lease=?,generation=generation+1
-            WHERE id=? RETURNING *""", (target, worker, iso(now + timedelta(seconds=seconds)), row["id"])).fetchone())
+        rows = [row]
+        if batch and target == "running" and row["carrier"] == "FEDEX":
+            rows.extend(db.execute("""SELECT * FROM tracking_jobs WHERE state='waiting'
+                AND carrier='FEDEX' AND due<=? AND id!=? ORDER BY due,id LIMIT 19""",
+                (stamp, row["id"])).fetchall())
+        tickets = []
+        for row in rows:
+            package = current_package(db, row, api)
+            previous = snapshot_time(package, api)
+            if previous and previous > (row["succeeded"] or ""):
+                raise TaskConflict("已有较新官网查询记录")
+            tickets.append(dict(db.execute("""UPDATE tracking_jobs SET state=?,owner=?,lease=?,generation=generation+1
+                WHERE id=? RETURNING *""", (target, worker, iso(now + timedelta(seconds=seconds)), row["id"])).fetchone()))
+        return tickets if batch else tickets[0]
 
 
 def record(db, row, now, outcome, elapsed):

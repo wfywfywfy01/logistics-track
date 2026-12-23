@@ -437,7 +437,9 @@ def test_fedex_dom_success_wins_over_late_api_parse_error(monkeypatch):
     assert result["source"] == "dom"
 
 
-def test_fedex_waits_for_authoritative_response_despite_early_page_status(monkeypatch):
+@pytest.mark.parametrize("early_body", ["876543210123\nDELIVERED\nMEMPHIS, TN US",
+                                        "We can't find that tracking number."])
+def test_fedex_waits_for_authoritative_response_despite_early_page_status(monkeypatch, early_body):
     import fedex_track
 
     response = _LateResponse("https://api.fedex.com/track/v2/shipments", {
@@ -455,7 +457,7 @@ def test_fedex_waits_for_authoritative_response_despite_early_page_status(monkey
                 self.sent = True
                 self.handler(self.response)
 
-    page = DelayedPage(response, "876543210123\nDELIVERED\nMEMPHIS, TN US")
+    page = DelayedPage(response, early_body)
     _install_fake_browser(monkeypatch, page)
     clock = iter((0, 0, 0.5, 1, 2))
     monkeypatch.setattr(fedex_track.time, "time", lambda: next(clock))
@@ -540,3 +542,17 @@ def test_fedex_web_package_scan_and_eta():
     row.pop("notFound")
     payload["output"]["packages"].append(row)
     assert parse_tracking_response(row["trackingNbr"], payload) is None
+
+
+def test_fedex_system_error_is_not_a_missing_parcel(monkeypatch):
+    import fedex_track
+    page = _LateResponsePage(types.SimpleNamespace(), "We can't find that tracking number.")
+    page.url = "https://www.fedex.com/fedextrack/system-error"
+    _install_fake_browser(monkeypatch, page)
+    result = fedex_track._track_once("876543210123", 1, 0, None)
+    assert not result.get("not_found") and not result["ok"]
+
+
+def test_fedex_web_exception_heading_overrides_generic_transit():
+    p = {"trackingNbr": "876543210123", "keyStatus": "Delivery exception", "keyStatusCD": "IT"}
+    assert parse_tracking_response(p["trackingNbr"], {"output": {"packages": [p]}})["stage"] == "异常"

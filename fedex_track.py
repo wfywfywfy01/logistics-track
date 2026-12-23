@@ -121,6 +121,8 @@ def parse_tracking_response(tracking, payload):
         latest = match.get("latestStatusDetail") or {}
     description = latest.get("statusByLocale") or latest.get("description") or ""
     stage = classify_status(latest.get("code"), description)
+    if web and description.strip().lower() in {"delivery exception", "shipment exception"}:
+        stage = "异常"
     if not stage:
         return {"tracking": tracking, "ok": False, "error": "unknown FedEx status",
                 "status_en": description}
@@ -253,22 +255,19 @@ def _track_once(tracking, timeout_nav, wait_ms, proxy):
                 if responses:
                     break
                 page.wait_for_timeout(500)
+            # Even a not-found page can precede a matching API response.
+            drain_responses()
+            if not responses:
                 try:
                     body = page.locator("body").inner_text() or ""
                 except Exception:
                     body = ""
-                lower = body.lower()
-                # A rendered status can precede a contradictory official response.
-                # Use DOM fallback only after the API response window has elapsed.
-                if "can't find that tracking number" in lower or \
-                        "tracking number cannot be found" in lower:
-                    break
-            drain_responses()
-            if not responses:
                 blocked = page_block(tracking, page, [navigation, *raw_responses])
                 if blocked and (blocked.get("limited") or blocked.get("verification") or
                                 not parse_dom_status(tracking, body)):
                     return blocked
+                if urlsplit(getattr(page, "url", "")).path.rstrip("/").endswith("/system-error"):
+                    return {"tracking": tracking, "ok": False, "error": "FedEx system error"}
         finally:
             close_context(context)
     if responses:
@@ -280,6 +279,77 @@ def _track_once(tracking, timeout_nav, wait_ms, proxy):
         return {"tracking": tracking, "ok": False,
                 "error": "FedEx response parse failed: " + parse_errors[-1]}
     return fallback
+
+
+def track_batch(numbers):
+    """Submit due parcels through the official tracking form and match exact numbers."""
+    from tracking_browser import browser_session, close_context, page_block
+    numbers = list(dict.fromkeys(numbers))
+    if not 1 <= len(numbers) <= 20 or not all(re.fullmatch(r"[0-9]{10,22}", n) for n in numbers):
+        raise ValueError("Invalid FedEx batch")
+    with browser_session("FEDEX") as browser:
+        options = {"locale": "en-US"}
+        if os.getenv("FEDEX_PROXY"):
+            options["proxy"] = {"server": os.environ["FEDEX_PROXY"]}
+        ctx = browser.new_context(**options)
+        try:
+            page = ctx.new_page()
+            hits = []
+            def receive(response):
+                url = urlsplit(response.url)
+                if url.netloc == "api.fedex.com" and url.path == "/track/v2/shipments":
+                    hits.append(response)
+            ctx.on("response", receive)
+            nav = page.goto("https://www.fedex.com/en-us/tracking.html",
+                            wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(3500)
+            blocked = page_block(numbers[0], page, [nav])
+            if blocked:
+                return {n: dict(blocked, tracking=n) for n in numbers}
+            if page.locator("dialog.fxg-geo-locator[open], dialog[open] .fxg-geo-locator__country-list").count():
+                page.keyboard.press("Escape")
+            page.wait_for_timeout(1500)
+            reject = page.get_by_role("button", name=re.compile("reject optional cookies|reject all", re.I))
+            if reject.count():
+                reject.first.click(timeout=5000)
+            fields = page.locator("input[id^=tracking_number_]:visible")
+            for i, number in enumerate(numbers):
+                field = fields.nth(i)
+                field.click(timeout=4500)
+                field.press_sequentially(number, delay=20)
+                if field.input_value().replace(" ", "") != number:
+                    raise ValueError("FedEx form did not retain the tracking number")
+            page.locator("button:visible").filter(has_text=re.compile(r"^\s*track\s*$", re.I)).first.click(timeout=10000)
+            results = {}
+            deadline = time.monotonic() + 35
+            while time.monotonic() < deadline and len(results) < len(numbers):
+                page.wait_for_timeout(500)
+                while hits:
+                    response = hits.pop(0)
+                    if response.status in (403, 429):
+                        blocked = page_block(numbers[0], ctx.pages[-1], [response])
+                        return {n: dict(blocked, tracking=n) for n in numbers}
+                    if response.status != 200:
+                        continue
+                    try:
+                        data = response.json()
+                    except ValueError:
+                        continue
+                    for n in numbers:
+                        try:
+                            result = parse_tracking_response(n, data)
+                        except (AttributeError, TypeError, ValueError):
+                            continue
+                        if result:
+                            results[n] = result
+            if len(results) < len(numbers):
+                blocked = page_block(numbers[0], ctx.pages[-1], [])
+                if blocked:
+                    for n in numbers:
+                        results.setdefault(n, dict(blocked, tracking=n))
+            return results
+        finally:
+            close_context(ctx)
 
 
 def track_fedex(tracking, timeout_nav=60000, wait_ms=25000, proxy=None, attempts=2):

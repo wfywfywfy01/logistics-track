@@ -13,16 +13,35 @@ from tracking_jobs import claim, finish, plan
 
 
 def step(store, worker, tracker=track):
-    ticket = claim(store, worker)
-    if not ticket:
+    tickets = claim(store, worker, batch=True)
+    if not tickets:
         return None
     start = time.monotonic()
+    first = tickets[0]
     try:
-        result = tracker(ticket["tracking"], ticket["carrier"])
-        if not isinstance(result, dict) or result.get("tracking") != ticket["tracking"]:
-            result = {"tracking": ticket["tracking"], "ok": False, "error": "no matching tracking data"}
+        if tracker is track and first["carrier"] == "FEDEX" and (len(tickets) > 1 or not first['failures']):
+            from fedex_track import track_batch
+            results = track_batch([t["tracking"] for t in tickets])
+        else:
+            results = {t["tracking"]: tracker(t["tracking"], t["carrier"]) for t in tickets}
     except Exception as exc:
-        result = {"tracking": ticket["tracking"], "ok": False, "error": type(exc).__name__}
+        results = {t["tracking"]: {"tracking": t["tracking"], "ok": False,
+                                  "error": type(exc).__name__} for t in tickets}
+    response = None
+    for ticket in tickets:
+        result = results.get(ticket["tracking"])
+        if not isinstance(result, dict) or result.get("tracking") != ticket["tracking"]:
+            result = {"tracking": ticket["tracking"], "ok": False, "error": "no official data"}
+        try:
+            response = _commit(store, ticket, result, start)
+        except TaskConflict:
+            if len(tickets) == 1:
+                raise
+            plan(store)
+    return response
+
+
+def _commit(store, ticket, result, start):
     response = finish(store, ticket, result, elapsed=int((time.monotonic() - start) * 1000))
     print("job=%d carrier=%s state=%s result=%s" % (
         ticket["id"], ticket["carrier"], response["state"], response.get("error") or "ok"), flush=True)
