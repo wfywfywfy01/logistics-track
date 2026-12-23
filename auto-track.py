@@ -9,6 +9,7 @@ import argparse, json, os, subprocess, sys, time
 from pathlib import Path
 from storage import Storage, TaskConflict
 import robust
+import node_notifications
 
 DATA = Path(os.environ.get("LOGIBOT_DATA_DIR") or "data")
 STORE = Storage(DATA)
@@ -101,8 +102,7 @@ def execute(a):
         if not task:
             break
         tasks.append(task)
-    pending_notifications = (STORE.pending_task_count("notify_group") +
-                             STORE.pending_task_count("notify_dm"))
+    pending_notifications = sum(STORE.pending_task_count(k) for k in node_notifications.KINDS)
     if a.queued_only and not tasks and not pending_notifications:
         print("no queued pipeline task", flush=True)
         return 0
@@ -112,11 +112,17 @@ def execute(a):
         return 0 if run(args, "通知重试") else 1
 
     steps = []
-    if not a.skip_track:
+    queued = os.getenv("TRACK_QUEUE_ENABLED") == "1"
+    if queued and not a.skip_track:
+        planner = ["tracking_worker.py", "--plan"]
+        if a.mode == "incremental":
+            planner.append("--changes")
+        steps.append((planner, "校对包裹任务", True))
+    elif not a.skip_track:
         steps.append((["track_all_ups.py", "--mode", a.mode or "full"], "抓官网", True))
     steps.extend([
         (["tracking-pipeline.py", "sync-sales-recipients", "--apply"], "同步分摊收件人", True),
-        (["wire_results.py"], "回填台账", True),
+        *([] if queued else [(["wire_results.py"], "回填台账", True)]),
         (["operations.py", "refresh"], "刷新异常待办", True),
         (["sync_sheet.py"], "同步云表格", False),
         (["backup.py"], "台账备份", True),

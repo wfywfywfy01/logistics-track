@@ -13,12 +13,19 @@ from storage import Storage, TaskConflict, iso
 from official_tracking import delivery_confirmed, result_hash, result_matches_package
 from carriers import detect_carrier
 
-DATA = Path((os.environ.get("LOGIBOT_DATA_DIR") or "data")); DATA.mkdir(parents=True, exist_ok=True)
+DATA = Path(os.environ.get("LOGIBOT_DATA_DIR") or "data")
+if globals().get("QUEUE_STORE") is not None:
+    DATA = globals()["QUEUE_STORE"].data_dir
+DATA.mkdir(parents=True, exist_ok=True)
 DB = DATA / "shipments.json"; SALES_MAP = DATA / "sales_map.json"; USERS_MAP = DATA / "users_map.json"; ORG_PEOPLE = DATA / "org_people.json"
 
 import robust
-STORE = Storage(DATA)
-STORE.migrate_legacy_json()
+import node_notifications as nodes
+import sendmail
+STORE = globals().get("QUEUE_STORE")
+if STORE is None:
+    STORE = Storage(DATA)
+    STORE.migrate_legacy_json()
 LEDGER_LOCK = robust.FileLock(str(DATA / ".ledger.lock"))
 
 def load_json(p, d=None):
@@ -235,7 +242,7 @@ def sync_sales_recipients(orders=None, *, apply=False, replay_latest=False, reci
                         events.append(history[-1])
                     tasks = []
                     for event in events:
-                        if event.get("notification_suppressed") or not (event.get("at") or event.get("observed_at")):
+                        if event.get("node_outbox") or event.get("notification_suppressed") or not (event.get("at") or event.get("observed_at")):
                             continue
                         candidates = _event_notification_tasks(order, current, event)
                         if replay_latest and event is history[-1]:
@@ -441,8 +448,15 @@ def _ingest_pair(order, intl, force=False, silent=False):
             current["status_observed_at"] = event_at
             if not silent:
                 current["needs_notify"] = True
-            tasks = [] if silent else _event_notification_tasks(
-                order, current, current["history"][-1])
+            if silent:
+                tasks = []
+            elif previous != intl:
+                current["bound_at"] = event_at
+                tasks = nodes.status_intents(order, current, {
+                    "tracking": intl, "carrier": current.get("carrier"), "status": current["status"],
+                    "binding_version": current["binding_version"]}, current["history"][-1], "已绑定国际运单")
+            else:
+                tasks = _event_notification_tasks(order, current, current["history"][-1])
         else:
             tasks = []
         outcome.update({"paired": order, "intl": intl,
@@ -497,6 +511,8 @@ def _event_text(official_event):
 def _official_node_text(shipment, event):
     """通知里带最新官网节点:优先本次事件对应的包裹,其次任一有官网快照的包裹。"""
     tracking = (event or {}).get("tracking")
+    if (event or {}).get("office_review"):
+        return "员工核对 " + str(event.get("detail") or "")[:100]
     packages = shipment.get("packages") or []
     ordered = ([item for item in packages if item.get("tracking") == tracking] +
                [item for item in packages if item.get("tracking") != tracking])
@@ -638,13 +654,15 @@ def _packages(shipment):
                 packages.append({"tracking": tracking,
                     "carrier": detect_carrier(tracking, declared) or "N/A",
                     "role": role, "status": shipment.get("status", "已出国际单"),
+                    "bound_at": shipment.get("bound_at") if role == "primary" else None,
                     "binding_version": int(shipment.get("binding_version") or 1),
                     "binding_history": [], "history": []})
     return packages
 
 
 def _package_rollup(packages):
-    statuses = [package.get("status", "已出国际单") for package in packages]
+    statuses = [package.get("status", "已出国际单") for package in packages if package.get("active", True)]
+    if not statuses: return "已预报"
     if statuses and all(status == "签收" for status in statuses): return "签收"
     if "签收" in statuses: return "部分签收"
     for exception in ("海关扣关", "退回", "异常"):
@@ -665,7 +683,7 @@ def add_package(order, tracking, carrier="", operator=None, reason=None):
         version = int(shipment.get("binding_version") or 0) + 1
         package = {"tracking": tracking, "carrier": detected,
                    "role": "primary" if not packages else "package", "status": "已出国际单",
-                   "binding_version": version, "binding_history": [], "history": []}
+                   "binding_version": version, "binding_history": [], "history": [], "bound_at": iso()}
         packages.append(package)
         shipment["binding_version"] = version
         if not shipment.get("intl"):
@@ -679,9 +697,10 @@ def add_package(order, tracking, carrier="", operator=None, reason=None):
                  "detail": "package added"})
             shipment["status"] = new; shipment["status_observed_at"] = event_at
             shipment["needs_notify"] = True
-            tasks = _event_notification_tasks(order, shipment, shipment["history"][-1])
+            tasks = nodes.status_intents(order, shipment, package, shipment["history"][-1], "已添加国际运单")
         else:
-            tasks = []
+            tasks = nodes.intents(order, shipment, package, package["status"],
+                                  [(package["bound_at"], "已添加国际运单")])
         outcome.update({"added": True, "tracking": tracking, "binding_version": version})
         return shipment, tasks
     audit = ({"entity_type": "package", "entity_id": tracking, "action": "add",
@@ -716,11 +735,12 @@ def replace_package(order, current_tracking, new_tracking, operator, reason=None
         package.setdefault("binding_history", []).append(event)
         package["binding_version"] = int(package.get("binding_version") or 0) + 1
         package["tracking"] = new_tracking
+        package["bound_at"] = event_at
         package["carrier"] = detected
         package["status"] = "已出国际单"
         package["history"] = []
         for key in ("official_tracking", "last_observation", "observation_observed_at",
-                    "status_observed_at"):
+                    "status_observed_at", "seen_tracking_nodes", "initial_scan_time"):
             package.pop(key, None)
         if shipment.get("intl") == current_tracking:
             shipment["intl"] = new_tracking; shipment["carrier"] = package["carrier"]
@@ -734,7 +754,7 @@ def replace_package(order, current_tracking, new_tracking, operator, reason=None
         shipment["status_observed_at"] = event_at
         shipment["needs_notify"] = True
         outcome.update({"replaced": True, **package})
-        return shipment, _event_notification_tasks(order, shipment, shipment["history"][-1])
+        return shipment, nodes.status_intents(order, shipment, package, shipment["history"][-1], "国际运单已更换")
     audit = ({"entity_type": "package", "entity_id": current_tracking, "action": "replace",
               "operator": operator, "reason": reason} if reason else None)
     if STORE.mutate_shipment(order, replace, audit=audit) is None:
@@ -743,7 +763,7 @@ def replace_package(order, current_tracking, new_tracking, operator, reason=None
 
 
 def package_update(order, tracking, status, detail="", observed_at=None, binding_version=None,
-                   official_tracking=None, official_result_hash=None):
+                   official_tracking=None, official_result_hash=None, *, transaction=None, audit=None):
     observed = parse_observed_at(observed_at)
     normalized = norm_status(status)
     outcome = {}
@@ -782,6 +802,7 @@ def package_update(order, tracking, status, detail="", observed_at=None, binding
             old_package in EXCEPTIONS and normalized in ("运输中", "清关中", "签收"))
         changed = normalized != old_package and (
             normalized in EXCEPTIONS or recovered or idx(normalized) > idx(old_package))
+        updates = nodes.update_nodes(package, official_tracking, changed, normalized, detail, observed)
         if changed:
             package.setdefault("history", []).append({"from": old_package, "to": normalized,
                 "at": iso(), "observed_at": observed, "detail": detail[:200]})
@@ -799,14 +820,21 @@ def package_update(order, tracking, status, detail="", observed_at=None, binding
             shipment.setdefault("history", []).append({"from": old_order, "to": aggregate,
                 "at": iso(), "observed_at": observed, "tracking": tracking,
                 "detail": "package status rollup"})
+            if audit and audit["action"] == "office_check" and official_tracking is None:
+                shipment["history"][-1].update(office_review=True, detail=detail[:200])
             shipment["status"] = aggregate; shipment["status_observed_at"] = observed
-            shipment["needs_notify"] = True
-            tasks = _event_notification_tasks(order, shipment, shipment["history"][-1])
-        else:
-            tasks = []
-        outcome.update({"changed": changed, "status": aggregate, "tracking": tracking})
+        # The per-parcel outbox owns this event, including recovery and retry.
+        tasks = nodes.intents(order, shipment, package, package.get("status", old_package), updates)
+        if aggregate != old_order:
+            if tasks:
+                shipment["history"][-1]["node_outbox"] = tasks[-1]["payload"]["event_key"]
+            else:
+                shipment["history"][-1]["notification_suppressed"] = True
+            shipment["needs_notify"] = bool(tasks)
+        outcome.update({"changed": changed, "status": aggregate, "tracking": tracking,
+                        "new_nodes": len(updates)})
         return shipment, tasks
-    if STORE.mutate_shipment(order, update) is None:
+    if STORE.mutate_shipment(order, update, transaction=transaction, audit=audit) is None:
         return {"changed": False, "error": "unknown order"}
     return outcome
 
@@ -853,6 +881,10 @@ def official_tracking_from_results(order, tracking, expected_observed_at=None,
         package = result
     if not isinstance(package, dict) or not package.get("ok") or "events" not in package:
         raise ValueError("authoritative official tracking result is unavailable")
+    return validated_snapshot(package, expected_observed_at, expected_binding_version, expected_result_hash)
+
+
+def validated_snapshot(package, expected_observed_at, expected_binding_version, expected_result_hash):
     current_hash = result_hash(package)
     if not expected_result_hash or current_hash != expected_result_hash:
         raise ValueError("official tracking result changed during apply")
@@ -951,7 +983,13 @@ def _track_update(order, status, detail="", observed_at=None, tracking=None,
             it["status"] = ns
             it["needs_notify"] = True
             it["status_observed_at"] = seen_at
-            tasks = _event_notification_tasks(order, it, it["history"][-1])
+            if tracking:
+                tasks = nodes.status_intents(order, it, {
+                    "tracking": tracking, "carrier": detect_carrier(tracking) or it.get("carrier"),
+                    "binding_version": binding_version or it.get("binding_version"), "status": ns},
+                    it["history"][-1], nodes.clean(detail)[:200] or ns)
+            else:
+                tasks = _event_notification_tasks(order, it, it["history"][-1])
         else:
             tasks = []
         it["last_observation"] = {"status": ns, "observed_at": seen_at,
@@ -1003,7 +1041,7 @@ def _queue_notifications(channel_id, bot_app_id=None, enqueue=True):
             if not current.get("needs_notify"):
                 return current, []
             h = (current.get("history") or [{}])[-1]
-            if h.get("notification_suppressed"):
+            if h.get("node_outbox") or h.get("notification_suppressed"):
                 return current, []
             if not h.get("at") and not h.get("observed_at"):
                 h = {**h, "at": "legacy:%s:%s" % (
@@ -1032,7 +1070,7 @@ def _delivery_outcome(output):
     return "accepted" if parsed.get("ok") is True else "rejected"
 
 
-def _drain_notification_kind(kind, worker, channel_id=None, bot_app_id=None):
+def _drain_notification_kind(kind, worker, channel_id=None, bot_app_id=None, routes=None):
     results = []
     remaining = STORE.pending_task_count(kind)
     while remaining > 0:
@@ -1042,16 +1080,38 @@ def _drain_notification_kind(kind, worker, channel_id=None, bot_app_id=None):
         remaining -= 1
         payload = task["payload"]
         delivery_started = False
+
+        def start_delivery():
+            nonlocal delivery_started
+            STORE.mark_delivery_inflight(task["id"], claim=task)
+            delivery_started = True
+
         try:
-            if kind == "notify_group":
+            node = payload.get("node")
+            if kind == "notify_sales":
+                followups = routes.deliveries(payload)
+                STORE.complete_task(task["id"], claim=task, followups=followups)
+                continue
+            if kind == "notify_email":
+                address = routes.email(payload["uid"])
+                title = "物流更新｜%s｜%s｜%s" % (payload["order"], payload["tracking"], payload["status"])
+                sendmail.deliver(address, title, payload["body"], before_send=start_delivery,
+                                 message_id=result_hash(task["dedupe_key"]))
+                STORE.complete_notification(task["id"], payload["order"], payload["event_key"],
+                                            {}, "SMTP accepted", claim=task)
+            elif kind == "notify_group":
+                channel = payload.get("channel_id") or channel_id
+                if node and not routes.group(channel, bot_app_id):
+                    raise ValueError("未能核验物流追踪群，请检查 CHANNEL_ID 和机器人账号权限")
                 body = payload["body"]
                 if body.encode("utf-8").decode("utf-8") != body or "?" in body or "�" in body:
                     raise ValueError("group message failed UTF-8 validation")
-                STORE.mark_delivery_inflight(task["id"], claim=task)
-                delivery_started = True
+                start_delivery()
                 out = cli(["im", "+agent-notify", "--target", "im", "--agent-slug", "logistics-track",
                            "--agent-name", "物流小助手", "--bot-name", "物流小助手",
-                           "--channel-id", payload.get("channel_id") or channel_id,
+                           "--channel-id", channel,
+                           *(["--event-id", payload["event_key"], "--idempotency-key", payload["event_key"]]
+                             if node else []),
                            "--body", payload["body"], "--no-json"])
                 outcome = _delivery_outcome(out)
                 if outcome != "accepted":
@@ -1063,6 +1123,10 @@ def _drain_notification_kind(kind, worker, channel_id=None, bot_app_id=None):
             else:
                 uid = payload.get("uid") or resolve_user(payload["name"])
                 if not uid: raise RuntimeError("recipient is missing or ambiguous")
+                if node:
+                    routes.contact(uid)
+                    if not bot_app_id:
+                        raise ValueError("未配置物流小助手 BOT_APP_ID")
                 if not STORE.bind_notification_recipient(task["id"], uid, claim=task):
                     results.append({"order": payload["order"], "kind": kind,
                                     "ok": True, "deduplicated": True})
@@ -1070,25 +1134,29 @@ def _drain_notification_kind(kind, worker, channel_id=None, bot_app_id=None):
                 app_id = payload.get("bot_app_id") or bot_app_id
                 args = (["im", "+bot-send-user", "--app-id", app_id, "--user-id", str(uid), "--body", payload["body"]]
                         if app_id else ["im", "+send-user", "--user-id", str(uid), "--body", payload["body"]])
-                STORE.mark_delivery_inflight(task["id"], claim=task)
-                delivery_started = True
+                if node:
+                    args.extend(["--idempotency-key", result_hash(task["dedupe_key"])])
+                start_delivery()
                 out = cli(args)
                 outcome = _delivery_outcome(out)
                 if outcome != "accepted":
                     if outcome == "rejected": delivery_started = False
                     raise RuntimeError("direct notification " + outcome)
+                checkpoint = {} if node else {"dm_notified_status": payload["status"],
+                                              "dm_notified_event": payload["event_key"]}
                 STORE.complete_notification(task["id"], payload["order"], payload["event_key"],
-                                            {"dm_notified_status": payload["status"],
-                                             "dm_notified_event": payload["event_key"]}, out, claim=task)
+                                            checkpoint, out, claim=task)
             results.append({"order": payload["order"], "kind": kind, "ok": True})
         except TaskConflict:
             results.append({"order": payload.get("order"), "kind": kind,
                             "ok": False, "reason": "task ownership changed"})
-        except CliRejected as error:
+        except (CliRejected, sendmail.MailRejected) as error:
             STORE.fail_task(task["id"], str(error), max_attempts=10, claim=task)
             results.append({"order": payload.get("order"), "kind": kind, "ok": False,
                             "unknown": False})
         except Exception as error:
+            if kind == "notify_email" and not isinstance(error, ValueError):
+                error = RuntimeError("邮件发送失败 " + type(error).__name__)
             if delivery_started:
                 STORE.mark_task_unknown(task["id"], "delivery outcome unknown: " + str(error),
                                         claim=task)
@@ -1101,10 +1169,19 @@ def _drain_notification_kind(kind, worker, channel_id=None, bot_app_id=None):
 def notify(channel_id, bot_app_id=None, dry=False):
     queued = _queue_notifications(channel_id, bot_app_id, enqueue=not dry)
     if dry:
+        for task in STORE.list_tasks(("pending", "retry"), limit=-1, kinds=nodes.KINDS):
+            payload = task["payload"]
+            if payload.get("node"):
+                queued.append({"order": payload["order"], "tracking": payload["tracking"],
+                               "kind": task["kind"], "line": payload["body"], "uid": payload.get("uid"),
+                               "event_key": payload["event_key"]})
         return {"notified": 0, "items": queued, "dry": True}
     worker = f"notify:{os.getpid()}"
-    results = _drain_notification_kind("notify_group", worker, channel_id, bot_app_id)
-    results.extend(_drain_notification_kind("notify_dm", worker, channel_id, bot_app_id))
+    routes = nodes.Routes(cli_json)
+    results = []
+    for kind in nodes.KINDS:
+        results.extend(_drain_notification_kind(kind, worker, channel_id,
+                                               bot_app_id or os.getenv("BOT_APP_ID"), routes))
     return {"notified": sum(1 for row in results if row["ok"] and not row.get("deduplicated")), "items": results,
             "failed": sum(1 for row in results if not row["ok"]), "dry": False}
 

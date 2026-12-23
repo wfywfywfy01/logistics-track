@@ -1,8 +1,21 @@
 # logistics-track 物流小助手
 
-后台服务：监听 IM 群里的预报 xlsx / 面单图片 / 文字配对，自动录单、抓 UPS/DHL/FedEx 官网轨迹、状态推进时推群并私聊录单人，并提供受保护的运营工作台。
+后台服务：监听 IM 群里的预报 xlsx / 面单图片 / 文字配对，自动录单、抓 UPS/DHL/FedEx 官网轨迹、按运单新增节点推群并通过 VPS 私信和邮件通知对应销售，并提供受保护的运营工作台。
 
-## 工作流
+## 服务端按包裹查件
+
+Docker 默认按包裹排期。群消息录单后，tracking_worker.py 分别领取到期包裹并直接回填。运营后台「查件监控」提供员工电脑补查、核对结果回填和重新排队。见[启用与回退说明](docs/package-tracking-queue.md)。
+
+## 物流节点通知
+
+- 每次成功回填按订单、运单、绑定版本、节点时间、地点和动作去重。新增多个节点时按时间逐条创建任务。同一节点的重复查询、列表重排和 ETA 变化不触发通知。无结构化扫描明细时，只通知已确认的状态变化。新增、配对及换单按实际变更通知，静默配对除外。
+- 旧包裹优先用上次保存的轨迹作为基线。没有基线时不批量补发历史，首次确认状态变化或新绑定运单取最新节点。新绑定后有明确发生时间的多个节点逐条发送。任务和运单更新在同一个 SQLite 事务中提交。
+- 在服务账号权限内查近 365 天的销售订单，先精确匹配订单号，XSD 数字后缀分单无精确记录才查母单。每位参与销售按销售用户 ID 去重，并在 VPS 在职内部通讯录核验。只发到该 ID 的企业邮箱或主邮箱中的 @vertu.cn 地址。无法唯一确认时保留任务，禁止按姓名猜测。
+- 物流追踪群使用物流小助手专家机器人。每次发送批次核验 CHANNEL_ID、群名、BOT_APP_ID 和机器人启用状态。个人 VPS 通知由 BOT_APP_ID 指定的物流小助手发送。部署文件 deploy/.env 需配置 SMTP_HOST、SMTP_PORT、SMTP_USER 和 SMTP_PASS，使用 SMTP over TLS。EMAIL_TO 只用于运维告警。
+- 在运营后台「通知回执」查看群通知、匹配订单销售、私聊通知、邮件通知。不同渠道分别重试，最多 10 次。发送后回执不确定的任务保留为 unknown，先核实再处理。邮件回执只表示 SMTP 服务已接收。
+- 可用 `python tracking-pipeline.py notify --dry --channel-id "$CHANNEL_ID"` 查看待发任务。预览不发送，也不会触发销售查询。销售匹配成功后才会生成个人私信和邮件任务。
+
+## 原批处理工作流（TRACK_QUEUE_ENABLED=0）
 
 ```
 群消息 ──► logi-watcher.py ──┬─ xlsx ──► tracking-pipeline.py ingest-forecast
@@ -16,7 +29,7 @@
                                 ├─ alert.py           海关扣关/退回/异常 推群警告
                                 ├─ sync_sheet.py      同步云文档表格
                                 ├─ backup.py          台账 zip 上传 V盘
-                                └─ tracking-pipeline.py notify   状态前进 → 推群 + 私聊
+                                └─ tracking-pipeline.py notify   运单新增节点 → 推群 + 私信 + 邮件
 ```
 
 - 台账唯一：`data/shipments.db`。旧 JSON 在首次启动时幂等迁移。消息、OCR、工作任务和通知均使用持久队列与租约。
@@ -108,7 +121,7 @@ ssh -L 8080:127.0.0.1:8080 <server>
 
 OCR 进程超时、退出异常或返回损坏数据时最多按 `OCR_MAX_ATTEMPTS` 重试，默认 3 次；OCR 正常完成但无法得到完整订单与运单配对时，原件直接进入工作台“人工审核”，不重复消耗识别资源。云表格同步依赖企业成员身份，失败会保留错误日志，但不再回滚已经完成的物流抓取、台账回填、备份和通知。
 
-FedEx、DHL 和 UPS 均从官网页面获取状态，失败时不会猜测结果。UPS 与 FedEx 页面抓取使用两次独立浏览器会话重试。
+FedEx、DHL 和 UPS 均从官网页面获取状态，失败时不会猜测结果。UPS 与 FedEx 抓取失败时最多尝试两次。明确要求验证或拒绝访问时交由员工处理。
 
 或 `cd deploy && docker compose up -d`。容器入口自动：Xvfb → xray 代理 → 看门狗 → 定时巡检（`TRACK_TIMES`）/ 每日对账（`RECONCILE_HOUR`）/ 每周日组织刷新 → 前台 watcher。
 

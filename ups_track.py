@@ -172,15 +172,8 @@ def _track_once(tn, timeout_nav, wait_ms, proxy, browser_channel=None):
     """proxy: SOCKS5 代理 URL, 形如 socks5://user:pass@host:port。
     不传则读环境变量 UPS_PROXY。中国数据中心出口直连会被 UPS 的 Akamai 杀 HTTP2,
     必须走海外代理(实测美国节点 GetStatus 200)。"""
-    from patchright.sync_api import sync_playwright
-    with sync_playwright() as p:
-        args = ["--no-sandbox", "--window-position=4000,4000"]
-        if os.environ.get("UPS_DISABLE_HTTP2") == "1":
-            args.append("--disable-http2")
-        launch_options = {"headless": False, "args": args}
-        if browser_channel:
-            launch_options["channel"] = browser_channel
-        b = p.chromium.launch(**launch_options)
+    from tracking_browser import browser_session, close_context, page_block
+    with browser_session("UPS", browser_channel) as b:
         kw = {"locale": "en-US", "viewport": {"width":1366, "height":768}}
         if proxy:
             kw["proxy"] = {"server": proxy}
@@ -204,7 +197,7 @@ def _track_once(tn, timeout_nav, wait_ms, proxy, browser_channel=None):
                     parse_errors.append(type(error).__name__)
 
         try:
-            pg.goto(f"https://www.ups.com/track?tracknum={tn}&loc=en_US",
+            navigation = pg.goto(f"https://www.ups.com/track?tracknum={tn}&loc=en_US",
                     timeout=timeout_nav, wait_until="domcontentloaded")
             for sel in ["#onetrust-accept-btn-handler", "button:has-text('Accept')"]:
                 try:
@@ -218,8 +211,12 @@ def _track_once(tn, timeout_nav, wait_ms, proxy, browser_channel=None):
                     break
                 pg.wait_for_timeout(1000)
             drain_responses()
+            if not result:
+                blocked = page_block(tn, pg, [navigation, *responses])
+                if blocked:
+                    return blocked
         finally:
-            b.close()
+            close_context(ctx)
     if result:
         return result
     if parse_errors:
@@ -241,7 +238,7 @@ def track_ups(tn, timeout_nav=60000, wait_ms=25000, proxy=None, attempts=2, brow
         except Exception as error:
             last = {"tracking": tn, "ok": False,
                     "error": type(error).__name__ + ": " + str(error)[:150]}
-        if (last.get("ok") or last.get("not_found") or last.get("request_rejected") or
+        if (last.get("verification") or last.get("limited") or last.get("ok") or last.get("not_found") or last.get("request_rejected") or
                 last.get("error") == "unknown UPS status"):
             return last
         if attempt + 1 < attempts:

@@ -43,6 +43,7 @@ def stat(label, value, href, detail=""):
 def shell(body, principal, csrf, section, issue_count=0, notification_count=0):
     role = principal["role"]
     links = [("orders", "/orders", "订单列表", ""),
+             ("tracking", "/tracking", "查件监控", ""),
              ("tasks", "/tasks", "异常待办", issue_count),
              ("notifications", "/notifications", "通知中心", notification_count),
              ("reports", "/reports/daily", "运营日报", "")]
@@ -301,7 +302,8 @@ def order_detail(shipment, view, evidence, audit, issues, role, issue_count=None
 
 KIND_LABELS = {"review": "人工复核", "tracking_failure": "官网抓取失败",
                "tracking_stale": "数据过期", "stalled": "物流停滞", "ocr": "面单 OCR",
-               "incoming_message": "消息处理", "notify_group": "群通知", "notify_dm": "私聊通知"}
+               "incoming_message": "消息处理", "notify_group": "群通知", "notify_dm": "私聊通知",
+               "notify_sales": "匹配订单销售", "notify_email": "邮件通知"}
 
 
 def tasks(rows, role, filters, page_number=1, per_page=25, total_override=None):
@@ -339,11 +341,11 @@ def tasks(rows, role, filters, page_number=1, per_page=25, total_override=None):
                  f"<div class='todo__foot'><span>更新：{display(item.get('updated_at'))}</span>"
                  f"<span>负责人：{display(payload.get('owner'), '未认领')}</span>"
                  + (f"<a href='/orders/{quote(order_no, safe='')}'>查看订单 {h(order_no)}</a>" if order_no else "") + "</div>")
-        if status_value == "unknown" and kind in ("notify_group", "notify_dm"):
+        if status_value == "unknown" and kind in ("notify_group", "notify_dm", "notify_email"):
             body += "<div class='uncertain-flag'>发送结果不确定。先人工核实接收情况，避免重复通知。</div>"
         actionable_source = (item.get("source") in ("task", "inbox") or
                              (item.get("source") == "incoming_message" and status_value == "dead"))
-        if role in ("admin", "operator") and actionable_source and kind not in ("notify_group", "notify_dm"):
+        if role in ("admin", "operator") and actionable_source and kind not in ("notify_group", "notify_dm", "notify_email"):
             if item.get("source") == "task":
                 endpoint = "/api/tasks/" + quote(str(item["id"]), safe="")
                 buttons = (f"<button class='btn btn--sm' formaction='{endpoint}/retry' data-confirm='确认重试？'>重试</button>"
@@ -388,7 +390,7 @@ def notifications(rows, filters, page_number=1, per_page=25, total_override=None
         tone = "warn" if status_value == "unknown" else "bad" if status_value == "dead" else "ok" if status_value == "succeeded" else "info"
         recipient = payload.get("channel_id") if item.get("kind") == "notify_group" else (payload.get("name") or payload.get("uid"))
         body += (f"<article class='todo' data-tone='{tone}'><div class='todo__head'>"
-                 f"<strong class='todo__title'>{h('群通知' if item.get('kind') == 'notify_group' else '私聊通知')}</strong>"
+                 f"<strong class='todo__title'>{h(KIND_LABELS.get(item.get('kind'), '通知'))}</strong>"
                  f"{badge(status_value, tone)}</div><div class='todo__foot'>"
                  + (f"<a href='/orders/{quote(order, safe='')}'>{h(order)}</a>" if order else "") +
                  f"<span>对象：{display(recipient)}</span><span>事件：{display(payload.get('status'))}</span>"
@@ -461,4 +463,72 @@ def users(items, audit):
     body += card("权限审计", "<div class='audit'>" + "".join(
         f"<div class='audit__row'><span>{h(item.get('created_at'))}</span><span>{h(item.get('operator'))}</span>"
         f"<span>{h(item.get('action'))} · {h(item.get('reason'))}</span></div>" for item in audit) + "</div>")
+    return body
+
+
+def tracking_console(rows, stats, principal, query, number):
+    from tracking_jobs import STAGES, REASONS
+    states = {"office": "待员工补查", "claimed": "员工核对中", "running": "官网查询中", "waiting": "已排期"}
+    links = {"UPS": "https://www.ups.com/track?loc=en_US&tracknum=",
+             "FEDEX": "https://www.fedex.com/fedextrack/?trknbr=",
+             "DHL": "https://www.dhl.com/global-en/home/tracking/tracking-express.html?submit=1&tracking-id="}
+    edit = principal["role"] in ("admin", "operator")
+    body = page("查件监控", "近 24 小时按查询次数统计，包含重试和员工回填。时间均为北京时间。")
+    from datetime import datetime, timedelta, timezone
+    def clock(value):
+        if not value:
+            return "—"
+        return datetime.fromisoformat(value).astimezone(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
+
+    overview = ""
+    for carrier, data in sorted(stats.items()):
+        total, ok = data.get("total", 0), data.get("ok", 0)
+        rate = f"{ok/total:.1%}" if total else "暂无样本"
+        overview += (f"<tr><td>{h(carrier)}</td><td>{ok} / {total}</td><td>{rate}</td>"
+                     f"<td>{data.get('challenges', 0)}</td><td>{data.get('pending', 0)}</td>"
+                     f"<td>{data.get('office', 0)}</td></tr>")
+    body += ("<div class=table-scroll><table class=grid><thead><tr><th>承运商</th><th>成功 / 总次数</th>"
+             "<th>成功率</th><th>人机验证</th><th>到期待查</th><th>待员工处理</th></tr></thead>"
+             f"<tbody>{overview}</tbody></table></div>")
+    body += (f"<form class=toolbar action=/tracking><input class=input name=q value='{h(query)}' "
+             "placeholder='订单号或运单号'><button class='btn btn--primary'>查找</button>"
+             "<a class=btn href=/tracking>刷新全部</a></form>")
+    for row in rows[:50]:
+        state, tracking, carrier = row["state"], row["tracking"], row["carrier"]
+        reason = REASONS.get(row["error"], "")
+        link = links.get(carrier)
+        actions = ""
+        if link:
+            actions += (f"<a class='btn btn--ghost' target=_blank rel='noopener noreferrer' "
+                        f"href='{h(link + quote(tracking, safe=''))}'>在本机打开官网</a>")
+        base = f"/api/tracking/{row['id']}/"
+        fields = f"<input type=hidden name=generation value='{row['generation']}'>"
+        def action(path, label):
+            return (f"<form class=api-form method=post action='{base}{path}'>{fields}"
+                    f"<input type=hidden name=reason value='{label}'><button class=btn>{label}</button></form>")
+        if edit and (state == "office" or row["can_assist"]):
+            actions += action("claim", "领取补查")
+        if edit and state in ("waiting", "office") and link:
+            actions += action("retry", "重新排队")
+        if state == "claimed":
+            actions += f"<p>领取人 {h(row['owner'])} · 有效至 {clock(row['lease'])}</p>"
+            if edit and row["owner"] == principal["username"]:
+                options = "".join(f"<option>{h(stage)}</option>" for stage in STAGES)
+                actions += _action_form("回填官网核对结果", base + "confirm",
+                    fields + f"<input type=hidden name=tracking value='{h(tracking)}'>"
+                    f"<label>官网状态<select name=stage required><option value=''>请选择</option>{options}</select></label>"
+                    "<p class=sub>请在操作原因中填写核对的物流节点、地点和时间，勿填写收件人信息。</p>",
+                    "确认回填", "已核对官网运单号及状态？此次回填可能触发物流通知。")
+                actions += action("release", "退回待补查")
+        due = max(row["due"] or "", row["until_at"] or "") if state == "waiting" else None
+        label = "官网暂停中" if row["until_at"] and state == "waiting" else states[state]
+        summary = (f"<p>{badge(label)} {h(reason)} · 连续失败 {row['failures']} 次</p>"
+                   f"<p>最近尝试 {clock(row['attempted'])} · 最近成功 {clock(row['succeeded'])} · 下次计划 {clock(due)}</p>")
+        body += card(f"{row['order_no']} · {carrier} · {tracking}", summary + actions, "mt-4")
+    if not rows:
+        body += empty("没有匹配的待查包裹")
+    for delta, visible, label in ((-1, number > 1, "上一页"), (1, len(rows) > 50, "下一页")):
+        if visible:
+            url = urlencode({"q": query, "page": number + delta})
+            body += f"<a class=btn href='/tracking?{h(url)}'>{label}</a>"
     return body

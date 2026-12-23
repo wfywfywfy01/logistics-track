@@ -187,12 +187,8 @@ def page_failure(tracking, statuses, body):
 
 
 def _track_once(tracking, timeout_nav, wait_ms, proxy):
-    from patchright.sync_api import sync_playwright
-    with sync_playwright() as playwright:
-        args = ["--no-sandbox", "--window-position=4000,4000"]
-        if os.environ.get("FEDEX_DISABLE_HTTP2", os.environ.get("UPS_DISABLE_HTTP2")) == "1":
-            args.append("--disable-http2")
-        browser = playwright.chromium.launch(headless=False, args=args)
+    from tracking_browser import browser_session, close_context, page_block
+    with browser_session("FEDEX") as browser:
         options = {"locale": "en-US", "viewport": {"width": 1366, "height": 768}}
         if proxy:
             options["proxy"] = {"server": proxy}
@@ -223,7 +219,7 @@ def _track_once(tracking, timeout_nav, wait_ms, proxy):
                     parse_errors.append(type(error).__name__)
 
         try:
-            page.goto("https://www.fedex.com/wtrk/track/?trknbr=" + quote(str(tracking)),
+            navigation = page.goto("https://www.fedex.com/wtrk/track/?trknbr=" + quote(str(tracking)),
                       timeout=timeout_nav, wait_until="domcontentloaded")
             deadline = time.time() + wait_ms / 1000
             while time.time() < deadline and not responses:
@@ -242,8 +238,13 @@ def _track_once(tracking, timeout_nav, wait_ms, proxy):
                         "tracking number cannot be found" in lower:
                     break
             drain_responses()
+            if not responses:
+                blocked = page_block(tracking, page, [navigation, *raw_responses])
+                if blocked and (blocked.get("limited") or blocked.get("verification") or
+                                not parse_dom_status(tracking, body)):
+                    return blocked
         finally:
-            browser.close()
+            close_context(context)
     if responses:
         return responses[0]
     fallback = page_failure(tracking, statuses, body)
@@ -261,7 +262,8 @@ def track_fedex(tracking, timeout_nav=60000, wait_ms=25000, proxy=None, attempts
     for attempt in range(attempts):
         try:
             result = _track_once(tracking, timeout_nav, wait_ms, proxy)
-            if result.get("ok") or result.get("not_found"):
+            if (result.get("ok") or result.get("not_found") or result.get("verification") or
+                    result.get("limited") or result.get("request_rejected")):
                 return result
             errors.append(result.get("error") or "no official tracking data")
         except Exception as error:

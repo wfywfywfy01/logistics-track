@@ -6,6 +6,7 @@
 """
 import json, os, re, tempfile, time
 import robust
+from tracking_jobs import latest_results
 from storage import Storage
 
 DOC_ID = (os.environ.get("SHEET_DOC_ID") or "3e553a37-880d-4c72-873a-fa7caa3aef9c")
@@ -44,7 +45,7 @@ def main():
     store = Storage()
     store.migrate_legacy_json()
     db = store.get_shipments()
-    res = store.get_document("ups_results", {})
+    res = latest_results(store)
     rows = sorted(db.values(), key=lambda x: x.get("orderNo", ""))
     cells = []
     for ci, h in enumerate(HEADERS):

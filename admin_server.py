@@ -22,10 +22,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from carriers import detect_carrier
+from tracking_jobs import latest_results, monitor, desk_action
 from storage import Storage, TaskConflict
 from operations import build_daily_report
 from official_tracking import result_matches_package
 import admin_ui
+import node_notifications
+import office_tracking
 
 
 def parse_content_length(value):
@@ -581,7 +584,7 @@ def create_server(store, token, host="127.0.0.1", port=8080):
                               {"Content-Length": str(len(content)),
                                "Content-Disposition": "inline; filename=evidence; filename*=UTF-8''" + quote(path.name, safe="")})
                 return self.wfile.write(content)
-            tracking_results = store.get_document("ups_results", {}) if (
+            tracking_results = latest_results(store) if (
                 parsed.path == "/api/track" or parsed.path.startswith("/api/track/") or
                 parsed.path == "/api/shipments") else {}
             if parsed.path == "/api/track":
@@ -658,7 +661,7 @@ def create_server(store, token, host="127.0.0.1", port=8080):
                 statuses = (params.get("status") or ["pending,retry,dead,unknown"])[0].split(",")
                 return self._json(200, {"items": store.list_issues(tuple(statuses))})
             if parsed.path == "/api/notifications":
-                return self._json(200, {"items": store.list_tasks(kinds=("notify_group", "notify_dm"))})
+                return self._json(200, {"items": store.list_tasks(kinds=node_notifications.KINDS)})
             if parsed.path == "/api/users":
                 if principal["role"] != "admin":
                     return self._json(403, {"error": "permission denied"})
@@ -669,7 +672,7 @@ def create_server(store, token, host="127.0.0.1", port=8080):
             if parsed.path in ("/", "/orders"):
                 rows = _orders(store, (params.get("q") or [""])[0],
                                (params.get("status") or [""])[0])
-                results = store.get_document("ups_results", {})
+                results = latest_results(store)
                 views = [track_view(row, results.get(row.get("orderNo")), tracking_max_age_hours)
                          for row in rows]
                 try: page_number = int((params.get("page") or ["1"])[0])
@@ -682,7 +685,7 @@ def create_server(store, token, host="127.0.0.1", port=8080):
                 if not shipment: return self._html(404, "<h1>订单不存在</h1>")
                 evidence = store.evidence_for_order(order)
                 view = track_view(shipment,
-                    store.get_document("ups_results", {}).get(order), tracking_max_age_hours)
+                    latest_results(store).get(order), tracking_max_age_hours)
                 linked, linked_total = store.issues_page(order=order, limit=500)
                 body = admin_ui.order_detail(shipment, view, evidence, store.list_audit(order),
                                              linked, principal["role"], linked_total)
@@ -705,7 +708,7 @@ def create_server(store, token, host="127.0.0.1", port=8080):
                 except ValueError: page_number = 1
                 page_number = max(1, page_number)
                 status = (params.get("status") or [""])[0]
-                kinds = ("notify_group", "notify_dm")
+                kinds = node_notifications.KINDS
                 statuses = (status,) if status else None
                 total = store.task_count(statuses=statuses, kinds=kinds)
                 page_number = min(page_number, max(1, (total + 24) // 25))
@@ -713,6 +716,15 @@ def create_server(store, token, host="127.0.0.1", port=8080):
                     offset=(page_number - 1) * 25)
                 return self._html(200, admin_ui.notifications(rows,
                     {"status": status}, page_number, total_override=total), "notifications")
+            if parsed.path == "/tracking":
+                query = (params.get("q") or [""])[0].strip()
+                try:
+                    page = min(1000000, max(1, int((params.get("page") or ["1"])[0])))
+                except ValueError:
+                    page = 1
+                rows, stats = monitor(store, query, page)
+                return self._html(200, admin_ui.tracking_console(
+                    rows, stats, principal, query, page), "tracking")
             if parsed.path == "/reports/daily":
                 report = build_daily_report(
                     store, freshness_hours=os.environ.get("TRACKING_DATA_MAX_AGE_HOURS"))
@@ -727,6 +739,16 @@ def create_server(store, token, host="127.0.0.1", port=8080):
 
         def do_POST(self):
             parsed_path = urlsplit(self.path).path
+            if parsed_path == "/api/office-tracking":
+                if (os.environ.get("TRACK_QUEUE_ENABLED") == "0" or
+                        not office_tracking.authorized(self.headers.get("Authorization", ""))):
+                    return self._json(403, {"error": "office credential required"})
+                try:
+                    return self._json(200, office_tracking.exchange(store, self._read_json()))
+                except TaskConflict:
+                    return self._json(409, {"error": "task changed or expired"})
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    return self._json(400, {"error": "invalid office result"})
             if parsed_path == "/login":
                 try:
                     form = self._read_form()
@@ -812,6 +834,15 @@ def create_server(store, token, host="127.0.0.1", port=8080):
                 return self._json(200, result)
             if principal["role"] not in ("admin", "operator"):
                 return self._json(403, {"error": "permission denied"})
+            if len(parts) == 4 and parts[:2] == ["api", "tracking"]:
+                if os.environ.get("TRACK_QUEUE_ENABLED") == "0":
+                    return self._json(409, {"error": "包裹队列已停用"})
+                try:
+                    return self._json(200, desk_action(store, int(parts[2]), parts[3], operator, payload))
+                except TaskConflict as error:
+                    return self._json(409, {"error": str(error)})
+                except (ValueError, TypeError, OverflowError):
+                    return self._json(400, {"error": "核对任务编号、状态及操作原因"})
             if len(parts) == 5 and parts[:2] == ["api", "messages"] and parts[4] == "retry":
                 try:
                     result = store.retry_message(unquote(parts[2]), unquote(parts[3]), operator, reason)

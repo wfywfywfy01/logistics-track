@@ -5,6 +5,7 @@
 """
 import argparse, json, os, re, subprocess, sys, time
 import robust
+from tracking_jobs import latest_results
 from storage import Storage
 
 ADMIN_UID = (os.environ.get("ADMIN_USER_ID") or "13365")
@@ -36,7 +37,7 @@ def main():
     store = Storage()
     store.migrate_legacy_json()
     db = store.get_shipments()
-    res = store.get_document("ups_results", {})
+    res = latest_results(store)
     missing_intl, in_transit, abnormal, delivered, unmatched = [], [], [], [], []
     # 未匹配的非子单: 每日自动重新匹配(新单销售系统同步后即可命中)
     for _o in ([] if a.dry else [k for k, v in db.items() if not v.get("salesperson") and not re.search(r"-\d+$", k)]):

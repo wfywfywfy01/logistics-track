@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from carriers import detect_carrier
 from official_tracking import result_matches_package
+from tracking_jobs import latest_results
 from storage import Storage
 
 
@@ -62,7 +63,7 @@ def refresh_operational_tasks(store, now=None, thresholds=None, freshness_hours=
     freshness_hours = float(freshness_hours) if freshness_hours not in (None, "") else None
     reported = {carrier: thresholds.get(carrier, "N/A") for carrier in ("UPS", "DHL", "FEDEX")}
     shipments = store.get_shipments()
-    results = store.get_document("ups_results", {})
+    results = latest_results(store)
     operational_kinds = ("tracking_failure", "tracking_stale", "stalled")
     operational_orders = {str(row["payload"].get("order") or "") for row in
                           store.list_tasks(("pending", "retry", "running", "unknown", "dead"),
@@ -95,6 +96,8 @@ def refresh_operational_tasks(store, now=None, thresholds=None, freshness_hours=
             carrier = current.get("carrier") or detect_carrier(tracking, shipment.get("carrier"))
             observed_value = current.get("observed_at") or "N/A"
             result_observed = _datetime(observed_value)
+            if current.get("scheduler_state") in ("closed", "waiting", "running") and not result_observed:
+                continue
             if not current.get("ok") or result_observed is None:
                 reason = ("official tracking failed" if not current.get("ok") else
                           "official tracking observation time unavailable")
@@ -123,6 +126,8 @@ def refresh_operational_tasks(store, now=None, thresholds=None, freshness_hours=
         stalled_tasks = []
         for current in evaluations:
             result_observed = _datetime(current.get("observed_at"))
+            if current.get("scheduler_state") in ("closed", "waiting", "running") and not result_observed:
+                continue
             if not current.get("ok") or result_observed is None:
                 continue
             if (freshness_hours is not None and
@@ -159,7 +164,7 @@ def build_daily_report(store, now=None, freshness_hours=None):
     freshness_hours = float(freshness_hours) if freshness_hours not in (None, "") else "N/A"
     local_day = now.astimezone(ZoneInfo("Asia/Shanghai")).date()
     shipments = store.get_shipments()
-    results = store.get_document("ups_results", {})
+    results = latest_results(store)
     delivered = []
     for order, shipment in shipments.items():
         if any(event.get("to") == "签收" and _datetime(event.get("at")) and

@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 """Transactional local state for logistics-track."""
+from contextlib import nullcontext
 import hashlib
 import hmac
 import json
@@ -124,6 +125,29 @@ class Storage:
                     last_error TEXT,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS tracking_jobs (
+                    id INTEGER PRIMARY KEY,
+                    order_no TEXT NOT NULL REFERENCES shipments(order_no) ON DELETE CASCADE,
+                    tracking TEXT NOT NULL, carrier TEXT NOT NULL, version INTEGER NOT NULL,
+                    state TEXT NOT NULL, due TEXT, owner TEXT, lease TEXT, generation INTEGER NOT NULL DEFAULT 0,
+                    failures INTEGER NOT NULL DEFAULT 0, error TEXT, attempted TEXT, succeeded TEXT,
+                    channel TEXT, result TEXT, UNIQUE(order_no,tracking,version,carrier)
+                );
+                CREATE INDEX IF NOT EXISTS tracking_due ON tracking_jobs(state,due,carrier);
+                CREATE TABLE IF NOT EXISTS tracking_attempts (
+                    id INTEGER PRIMARY KEY, job INTEGER NOT NULL, observed TEXT NOT NULL,
+                    carrier TEXT NOT NULL, channel TEXT NOT NULL, outcome TEXT NOT NULL,
+                    elapsed_ms INTEGER, operator TEXT
+                );
+                CREATE INDEX IF NOT EXISTS tracking_recent ON tracking_attempts(observed);
+                CREATE TABLE IF NOT EXISTS tracking_gates (
+                    carrier TEXT PRIMARY KEY, until_at TEXT NOT NULL, reason TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS tracking_dirty (order_no TEXT PRIMARY KEY);
+                CREATE TRIGGER IF NOT EXISTS tracking_new AFTER INSERT ON shipments
+                  BEGIN INSERT INTO tracking_dirty VALUES(NEW.order_no) ON CONFLICT DO NOTHING; END;
+                CREATE TRIGGER IF NOT EXISTS tracking_changed AFTER UPDATE OF payload ON shipments
+                  BEGIN INSERT INTO tracking_dirty VALUES(NEW.order_no) ON CONFLICT DO NOTHING; END;
                 CREATE TABLE IF NOT EXISTS tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     kind TEXT NOT NULL,
@@ -317,10 +341,11 @@ class Storage:
                     (order, json.dumps(payload, ensure_ascii=False), timestamp),
                 )
 
-    def mutate_shipment(self, order, mutator, create=False, audit=None):
+    def mutate_shipment(self, order, mutator, create=False, audit=None, *, transaction=None):
         """Read and write one shipment under the same SQLite write transaction."""
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with (nullcontext(transaction) if transaction is not None else self.connect()) as connection:
+            if transaction is None:
+                connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT payload FROM shipments WHERE order_no=?", (order,)
             ).fetchone()
@@ -766,7 +791,7 @@ class Storage:
                 raise TaskConflict("task is being processed")
             payload = json.loads(row["payload"])
             if action == "retry":
-                if row["kind"] in ("notify_group", "notify_dm") and row["status"] in (
+                if row["kind"] in ("notify_group", "notify_dm", "notify_email", "notify_sales") and row["status"] in (
                         "unknown", "succeeded"):
                     raise TaskConflict("delivered or uncertain notifications cannot be retried")
                 connection.execute(
@@ -792,7 +817,7 @@ class Storage:
                 if shipment_row:
                     shipment = json.loads(shipment_row["payload"])
                     history = shipment.get("history") or [{}]
-                    current_key = (history[-1].get("at") or history[-1].get("observed_at") or
+                    current_key = (history[-1].get("node_outbox") or history[-1].get("at") or history[-1].get("observed_at") or
                                    f"legacy:{shipment.get('status', '-')}:{int(shipment.get('binding_version') or 0)}")
                     if current_key == payload.get("event_key"):
                         if row["kind"] == "notify_group":
@@ -1023,12 +1048,14 @@ class Storage:
             items.append(item)
         return items, total
 
-    def complete_task(self, task_id, *, claim=None):
+    def complete_task(self, task_id, *, claim=None, followups=()):
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._check_claim(connection, "tasks", task_id, claim)
+            for item in followups:
+                self._insert_task(connection, item, iso())
             connection.execute(
-                "UPDATE tasks SET status='succeeded',lease_owner=NULL,lease_until=NULL,updated_at=? WHERE id=?",
+                "UPDATE tasks SET status='succeeded',last_error=NULL,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE id=?",
                 (iso(), task_id),
             )
 
@@ -1045,23 +1072,24 @@ class Storage:
             if row:
                 payload = json.loads(row["payload"])
                 history = payload.get("history") or [{}]
-                current_key = (history[-1].get("at") or history[-1].get("observed_at") or
+                current_key = (history[-1].get("node_outbox") or history[-1].get("at") or history[-1].get("observed_at") or
                                f"legacy:{payload.get('status', '-')}:{int(payload.get('binding_version') or 0)}")
                 if current_key == event_key:
                     applicable = dict(updates)
                     if task_payload.get("name") != payload.get("salesperson"):
                         applicable.pop("dm_notified_status", None)
                         applicable.pop("dm_notified_event", None)
-                    payload.update(applicable)
-                connection.execute(
-                    "UPDATE shipments SET payload=?,updated_at=? WHERE order_no=?",
-                    (json.dumps(payload, ensure_ascii=False), iso(), order),
-                )
+                    if applicable:
+                        payload.update(applicable)
+                        connection.execute(
+                            "UPDATE shipments SET payload=?,updated_at=? WHERE order_no=?",
+                            (json.dumps(payload, ensure_ascii=False), iso(), order),
+                        )
             task_payload["receipt"] = str(receipt or "")[:500]
             task_payload["completed_at"] = iso()
             connection.execute(
                 """UPDATE tasks SET status='succeeded',payload=?,lease_owner=NULL,
-                   lease_until=NULL,updated_at=? WHERE id=?""",
+                   last_error=NULL,lease_until=NULL,updated_at=? WHERE id=?""",
                 (json.dumps(task_payload, ensure_ascii=False), iso(), task_id),
             )
 

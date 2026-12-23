@@ -85,12 +85,8 @@ def parse_tracking_response(tn, shipment):
 def track_dhl(tn, timeout_nav=60000, wait_ms=25000, proxy=None):
     if proxy is None:
         proxy = os.environ.get("UPS_PROXY") or None
-    from patchright.sync_api import sync_playwright
-    with sync_playwright() as p:
-        args = ["--no-sandbox", "--window-position=4000,4000"]
-        if os.environ.get("UPS_DISABLE_HTTP2") == "1":
-            args.append("--disable-http2")
-        b = p.chromium.launch(headless=False, args=args)
+    from tracking_browser import browser_session, close_context, page_block
+    with browser_session("DHL") as b:
         kw = {"locale": "en-US", "viewport": {"width": 1366, "height": 768}}
         if proxy:
             kw["proxy"] = {"server": proxy}
@@ -120,7 +116,7 @@ def track_dhl(tn, timeout_nav=60000, wait_ms=25000, proxy=None):
                 except Exception as error:
                     parse_errors.append(type(error).__name__)
         try:
-            pg.goto("https://www.dhl.com/us-en/home/tracking.html",
+            navigation = pg.goto("https://www.dhl.com/us-en/home/tracking.html",
                     timeout=timeout_nav, wait_until="domcontentloaded")
             pg.wait_for_timeout(3500)
             for sel in ["#onetrust-accept-btn-handler",
@@ -144,6 +140,9 @@ def track_dhl(tn, timeout_nav=60000, wait_ms=25000, proxy=None):
                 pg.wait_for_timeout(1000)
             drain_responses()
             if "data" not in got:
+                blocked = page_block(tn, pg, [navigation, *responses])
+                if blocked:
+                    return blocked
                 # 重试一次: 重新填单号提交
                 try:
                     el = pg.query_selector("input[name=tracking-id]")
@@ -157,8 +156,12 @@ def track_dhl(tn, timeout_nav=60000, wait_ms=25000, proxy=None):
                     drain_responses()
                 except Exception:
                     pass
+                if "data" not in got:
+                    blocked = page_block(tn, pg, responses)
+                    if blocked:
+                        return blocked
         finally:
-            b.close()
+            close_context(ctx)
     s = got.get("data")
     if not s:
         if parse_errors:

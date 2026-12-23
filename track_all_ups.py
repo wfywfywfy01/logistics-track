@@ -22,11 +22,10 @@ for k, v in db.items():
             packages.append({"tracking": v["alt_intl"], "carrier": v.get("carrier"),
                              "binding_version": v.get("binding_version", 0)})
     for package in packages:
-        if package.get("tracking"):
+        if (package.get("tracking") and package.get("active", True)
+                and (package.get("status") or v.get("status")) not in ("签收", "退回")):
             pairs.append((k, package))
-# 增量模式: 只抓"会变动"的单; 签收/异常只在 full(每天09:05) 里复查
-if MODE == "incremental":
-    pairs = [(k, p) for k, p in pairs if (db[k].get("status") or "") in ("已预报", "已出国际单", "运输中", "清关中", "部分签收", "异常")]
+# Both legacy modes skip terminal packages, never exclude a customs hold.
 # 在途优先(最可能变化), 签收垫底
 order_rank = {"运输中": 0, "清关中": 1, "已出国际单": 2, "已预报": 3, "异常": 4, "海关扣关": 4, "签收": 5, "退回": 5}
 pairs.sort(key=lambda x: order_rank.get(db[x[0]].get("status"), 9))
@@ -120,7 +119,8 @@ def run_batch(rows):
         futures = [executor.submit(one, order, package) for order, package in rows]
         for future in futures:
             try:
-                future.result()
+                result = future.result()
+                failed += int(not result.get("ok"))
                 completed += 1
             except Exception as error:
                 failed += 1
@@ -131,5 +131,6 @@ def run_batch(rows):
 batch = run_batch(pairs)
 print("DONE expected=%d completed=%d failed=%d" % (
     batch["expected"], batch["completed"], batch["failed"]), flush=True)
-if batch["failed"]:
+print("successful=%d pending_recovery=%d" % (batch["expected"] - batch["failed"], batch["failed"]), flush=True)
+if batch["completed"] != batch["expected"]:
     raise SystemExit(1)

@@ -5,6 +5,7 @@ FROM docker.m.daocloud.io/library/python:3.12-slim
 ENV PYTHONUNBUFFERED=1 \
     PYTHONIOENCODING=utf-8 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    TRACK_QUEUE_ENABLED=1 \
     DISPLAY=:99 \
     TZ=Asia/Shanghai
 

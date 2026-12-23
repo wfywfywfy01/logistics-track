@@ -104,7 +104,21 @@ if [ -n "$ADMIN_TOKEN" ]; then
   supervise admin
 fi
 
-# 每天两轮全量巡检 (09:05 / 15:05, Asia/Shanghai); 群里来新料时 watcher 还会即时触发一轮
+if [ "${TRACK_QUEUE_ENABLED:-0}" = "1" ]; then
+  for slot in 1 2; do
+    python -u tracking_worker.py --slot "$slot" &
+    supervise "tracking-$slot"
+  done
+  (
+    while true; do
+      sleep 600
+      python operations.py refresh || echo "[operations] refresh failed"
+    done
+  ) &
+  supervise tracking-issues
+fi
+
+# 每天两轮台账巡检 (09:05 / 15:05, Asia/Shanghai); 群里来新料时 watcher 还会即时触发一轮
 TRACK_TIMES="${TRACK_TIMES:-09:05,15:05}"
 (
   while true; do
