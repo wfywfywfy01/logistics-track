@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -27,7 +28,11 @@ import robust
 WORK_FILE = REPO / "_local_work_ups.json"
 OUT_FILE = REPO / "_local_ups_results.json"
 DOCKER_HOST = os.environ.get("DOCKER_HOST", "tcp://10.100.0.176:2375")
-CONTAINER = "logistics-track"
+
+
+def container_name():
+    return os.environ.get("LOGISTICS_CONTAINER") or "vertu-workbench-logistics-track"
+
 
 EXPORT_CODE = """
 import json, sqlite3
@@ -65,7 +70,7 @@ def save_json(path, value):
 
 
 def export_worklist():
-    process = docker("exec", "-i", CONTAINER, "python3", "-", input=EXPORT_CODE.encode("utf-8"))
+    process = docker("exec", "-i", container_name(), "python3", "-", input=EXPORT_CODE.encode("utf-8"))
     items = json.loads(process.stdout.decode("utf-8"))
     save_json(WORK_FILE, items)
     print("导出待查清单: %d 单" % len(items), flush=True)
@@ -104,7 +109,7 @@ def fetch_pending(work, limit=0, retry_failed=False, refresh_active=False):
         pending = pending[:limit]
     print("本轮待抓 %d 单(缓存 %d)" % (len(pending), len(results)), flush=True)
     if not pending:
-        return results
+        return {} if refresh_active else results
 
     done = ok = 0
     for item in pending:
@@ -124,14 +129,14 @@ def fetch_pending(work, limit=0, retry_failed=False, refresh_active=False):
     print("抓取完成:本轮 %d 单,成功 %d,累计 %d" % (done, ok, len(results)), flush=True)
     if not ok:
         raise RuntimeError("UPS local channel returned no successful tracking results")
-    return results
+    return {item["tracking"]: results[item["tracking"]] for item in pending} if refresh_active else results
 
 
-def apply_results():
+def apply_results(path=None):
     merge_script = REPO / "tools" / "server_merge_local_results.py"
-    docker("cp", str(OUT_FILE), "%s:/tmp/local_ups_results.json" % CONTAINER)
-    docker("cp", str(merge_script), "%s:/tmp/merge_local.py" % CONTAINER)
-    merged = docker("exec", "-w", "/app", "-e", "PYTHONPATH=/app", CONTAINER,
+    docker("cp", str(path or OUT_FILE), "%s:/tmp/local_ups_results.json" % container_name())
+    docker("cp", str(merge_script), "%s:/tmp/merge_local.py" % container_name())
+    merged = docker("exec", "-w", "/app", "-e", "PYTHONPATH=/app", container_name(),
                     "python", "/tmp/merge_local.py", "/tmp/local_ups_results.json", "--apply", timeout=1800)
     summary = merged.stdout.decode("utf-8", "replace").strip().splitlines()
     print("合并应用:", summary[-1] if summary else "", flush=True)
@@ -150,7 +155,14 @@ def main():
     with robust.FileLock(OUT_FILE.with_suffix(".lock"), timeout=1):
         if not options.apply_only:
             work = export_worklist()
-            fetch_pending(work, options.limit, options.retry_failed, options.refresh_active)
+            fresh = fetch_pending(work, options.limit, options.retry_failed, options.refresh_active)
+            if options.refresh_active:
+                if fresh and not options.skip_apply:
+                    with tempfile.TemporaryDirectory() as folder:
+                        batch = Path(folder) / "batch.json"
+                        save_json(batch, fresh)
+                        apply_results(batch)
+                return
         if not options.skip_apply and (options.apply_only or OUT_FILE.exists()):
             apply_results()
 

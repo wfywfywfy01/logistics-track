@@ -223,3 +223,13 @@ def test_official_request_rejection_is_not_immediately_retried(monkeypatch):
     monkeypatch.setattr(ups_track.time, 'sleep', lambda seconds: None)
     assert ups_track.track_ups(NUMBER, browser_channel='chrome', attempts=2) == rejection
     assert len(attempts) == 1
+def test_workbench_container(monkeypatch):
+    monkeypatch.delenv("LOGISTICS_CONTAINER", raising=False)
+    assert channel.container_name() == "vertu-workbench-logistics-track"
+    monkeypatch.setenv("LOGISTICS_CONTAINER", "logistics-track")
+    assert channel.container_name() == "logistics-track"
+def test_refresh_only_uploads_current_results(local_channel):
+    channel.OUT_FILE.write_text(json.dumps({"old": {"ok": True}}), encoding="utf-8")
+    fresh = channel.fetch_pending([local_channel], refresh_active=True)
+    assert set(fresh) == {NUMBER}
+    assert "old" in json.loads(channel.OUT_FILE.read_text(encoding="utf-8"))

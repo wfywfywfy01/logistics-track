@@ -107,7 +107,7 @@ def main(argv=None):
     with open(args.path, encoding="utf-8-sig") as source:
         incoming = json.load(source)
     store = Storage()
-    with robust.FileLock(store.data_dir / ".auto-track.lock", timeout=30):
+    with robust.FileLock(store.data_dir / ".auto-track.lock", timeout=960):
         outcome = merge_results(store, incoming)
         orders = set(outcome.pop("accepted_orders"))
         if args.apply:
