@@ -427,7 +427,7 @@ def test_ocr_ingest_timeout_is_retryable_and_bounded(monkeypatch, tmp_path, caps
     ocr = load_ocr_label(monkeypatch, tmp_path)
     image = tmp_path / "label.png"
     image.write_bytes(b"fixture")
-    monkeypatch.setattr(ocr, "ocr_image", lambda _path: "XSD1==1Z1234567890")
+    monkeypatch.setattr(ocr, "ocr_image", lambda _path: "XSD1==1Z999AA10123456784")
     timeouts = []
 
     def timeout_ingest(*_args, **kwargs):
@@ -453,7 +453,7 @@ def test_ocr_ingest_exit_code_distinguishes_retry_from_review(
     ocr = load_ocr_label(monkeypatch, tmp_path)
     image = tmp_path / "label.png"
     image.write_bytes(b"fixture")
-    monkeypatch.setattr(ocr, "ocr_image", lambda _path: "XSD1==1Z1234567890")
+    monkeypatch.setattr(ocr, "ocr_image", lambda _path: "XSD1==1Z999AA10123456784")
     result = types.SimpleNamespace(returncode=returncode, stdout=b"failure", stderr=b"")
     monkeypatch.setattr(ocr.subprocess, "run", lambda *_args, **_kwargs: result)
     monkeypatch.setattr(sys, "argv", ["ocr_label.py", "--image", str(image)])
