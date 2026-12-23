@@ -518,3 +518,25 @@ def test_dhl_known_current_time_precedes_undated_history(later_scan):
         "Processed later" if later_scan else "Arrived at facility")
     assert result["latest_event"]["occurred_at_utc"] == (
         "2026-10-23T02:00:00Z" if later_scan else "2026-10-23T01:00:00Z")
+
+
+def test_fedex_web_package_scan_and_eta():
+    row = {"trackingNbr": "876543210123", "keyStatusCD": "IT", "keyStatus": "On the way",
+           "estDeliveryDt": "2026-12-24", "estDeliveryTm": "15:30:00",
+           "scanEventList": [{"date": "2026-12-23", "time": "09:56:00", "gmtOffset": "+02:00",
+                              "status": "Departed", "scanLocation": "Hub", "statusCD": "DP",
+                              "scanDetails": "Left facility"}]}
+    payload = {"output": {"packages": [{"trackingNbr": "other"}, row]}}
+    assert parse_tracking_response("wrong", payload) is None
+    result = parse_tracking_response(row["trackingNbr"], payload)
+    assert result["stage"] == "运输中"
+    assert result["events"][0]["occurred_at_utc"] == "2026-12-23T07:56:00Z"
+    assert result["latest_event"]["location"] == "Hub"
+    assert result["estimated_delivery"]["local_time_text"] == "15:30:00"
+    row["scanEventList"][0]["gmtOffset"] = ""
+    assert parse_tracking_response(row["trackingNbr"], payload)["events"][0]["occurred_at_utc"] == "N/A"
+    row["notFound"] = True
+    assert not parse_tracking_response(row["trackingNbr"], payload)["ok"]
+    row.pop("notFound")
+    payload["output"]["packages"].append(row)
+    assert parse_tracking_response(row["trackingNbr"], payload) is None

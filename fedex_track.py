@@ -54,6 +54,16 @@ def _utc_timestamp(value):
         return "N/A"
 
 
+def _web_event(item):
+    date, time = item.get("date") or "", item.get("time") or ""
+    offset = item.get("gmtOffset") or ""
+    stamp = f"{date}T{time}{offset}" if date and time else date or time
+    return {"source_time_text": stamp, "occurred_at_utc": _utc_timestamp(stamp),
+            "location": item.get("scanLocation") or "", "status": item.get("status") or "",
+            "description": item.get("scanDetails") or "", "code": item.get("statusCD") or "",
+            "exception_code": item.get("statusExceptionCode") or ""}
+
+
 def _event(item, fallback_location=None):
     return {
         "source_time_text": item.get("date") or item.get("dateAndTime") or "",
@@ -67,6 +77,9 @@ def _event(item, fallback_location=None):
 
 
 def _estimated_delivery(match):
+    if match.get("estDeliveryDt"):
+        return {"local_date_text": match["estDeliveryDt"], "local_time_text": match.get("estDeliveryTm") or "",
+                "from_utc": "N/A", "through_utc": "N/A"}
     window = match.get("estimatedDeliveryTimeWindow") or {}
     values = window.get("window") or window
     begins = values.get("begins") or values.get("begin") or ""
@@ -91,16 +104,29 @@ def parse_tracking_response(tracking, payload):
     match = next((row for row in results if str(
         (row.get("trackingNumberInfo") or {}).get("trackingNumber") or
         row.get("trackingNumber") or "") == str(tracking)), None)
-    if not match:
-        return None
-    latest = match.get("latestStatusDetail") or {}
+    web = not match
+    if web:
+        packages = [p for p in output.get("packages") or [] if isinstance(p, dict)
+                    and str(p.get("trackingNbr") or "") == str(tracking)]
+        if len(packages) != 1:
+            return None
+        match = packages[0]
+        if match.get("notFound") is True:
+            return {"tracking": tracking, "ok": False, "not_found": True,
+                    "error": "FedEx tracking number not found"}
+        if match.get("invalid") or match.get("successful") is False:
+            return None
+        latest = {"code": match.get("keyStatusCD"), "description": match.get("keyStatus")}
+    else:
+        latest = match.get("latestStatusDetail") or {}
     description = latest.get("statusByLocale") or latest.get("description") or ""
     stage = classify_status(latest.get("code"), description)
     if not stage:
         return {"tracking": tracking, "ok": False, "error": "unknown FedEx status",
                 "status_en": description}
     scans = match.get("scanEvents") or []
-    events = [_event(item, latest.get("scanLocation")) for item in scans]
+    events = ([_web_event(item) for item in match.get("scanEventList") or []] if web else
+              [_event(item, latest.get("scanLocation")) for item in scans])
     latest_event = select_latest_event(events, {
         "source_time_text": "", "occurred_at_utc": "N/A",
         "location": _location(latest.get("scanLocation")),
